@@ -1,28 +1,147 @@
-name: Build MyDesk Windows (cached)
+name: Build MyDesk Windows (installer + portable)
 
 on:
-  push:
-    branches:
-      - mydesk
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: mydesk-win-x64-portable
+  group: mydesk-win-x64-release
   cancel-in-progress: true
 
+env:
+  MYDESK_VERSION: 1.7.9-mydesk
+
 jobs:
-  build-windows:
-    name: Build MyDesk portable client (x64)
+  prepare:
+    name: Apply OpenH264 decoder changes and commit
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Checkout mydesk branch
+        uses: actions/checkout@v5
+        with:
+          ref: mydesk
+          fetch-depth: 0
+      - name: Patch decoder to OpenH264 software path
+        shell: bash
+        run: |
+          python3 - <<'PATCHPY'
+          from pathlib import Path
+
+          def patch(path, replacements):
+              p = Path(path)
+              s = p.read_text(encoding="utf-8")
+              original = s
+              for old, new in replacements:
+                  if old not in s:
+                      if new in s:
+                          continue
+                      raise SystemExit(f"pattern not found in {path}: {old[:90]!r}")
+                  s = s.replace(old, new, 1)
+              if s != original:
+                  p.write_text(s, encoding="utf-8")
+                  print("patched", path)
+              else:
+                  print("already patched", path)
+
+          patch("apps/desktop/src/gui/runtime/gui_runtime.cpp", [
+              (
+                  "  // MiniRTC selects the available hardware backend and falls back to software.\n"
+                  "  params_.hardware_acceleration = true;",
+                  "  // Decode H.264 in software with Cisco OpenH264, matching KuKu Remote's\n"
+                  "  // OpenH264 software decoder instead of the Windows D3D11/WMF hardware path.\n"
+                  "  params_.hardware_acceleration = false;",
+              ),
+              (
+                  "  preferred_video_codec_ = config_center_->GetPreferredVideoCodec();",
+                  "  // OpenH264 decodes H.264 Annex-B; negotiate H.264 with the remote peer.\n"
+                  "  preferred_video_codec_ = MiniRtcVideoCodec::H264Only;",
+              ),
+          ])
+
+          patch("apps/desktop/src/gui/application/gui_application.cpp", [
+              (
+                  "    MiniRtcConnectionParams params{};\n"
+                  "    params.video_codec = config_center_->GetPreferredVideoCodec();\n"
+                  "    params.hardware_acceleration = true;",
+                  "    MiniRtcConnectionParams params{};\n"
+                  "    params.video_codec = MiniRtcVideoCodec::H264Only;\n"
+                  "    params.hardware_acceleration = false;",
+              ),
+          ])
+
+          patch("apps/desktop/src/platform/windows/gui/application/local_host_application.cpp", [
+              (
+                  "          const int codec = message.value(\"codec\", message.value(\"av1\", false) ? 1 : 0);\n"
+                  "          if (peer_ && turn >= 0 && turn <= 3 && codec >= 0 &&\n"
+                  "              codec <= static_cast<int>(MiniRtcVideoCodec::H264Only)) {\n"
+                  "            MiniRtcConnectionParams params{};\n"
+                  "            params.video_codec = static_cast<MiniRtcVideoCodec>(codec);\n"
+                  "            params.hardware_acceleration = message.value(\"hardware_acceleration\", true);",
+                  "          // Match KuKu Remote's OpenH264 software H.264 decoding path.\n"
+                  "          const int codec = static_cast<int>(MiniRtcVideoCodec::H264Only);\n"
+                  "          if (peer_ && turn >= 0 && turn <= 3 && codec >= 0 &&\n"
+                  "              codec <= static_cast<int>(MiniRtcVideoCodec::H264Only)) {\n"
+                  "            MiniRtcConnectionParams params{};\n"
+                  "            params.video_codec = MiniRtcVideoCodec::H264Only;\n"
+                  "            params.hardware_acceleration = false;",
+              ),
+          ])
+
+          doc = Path("MYDESK.md")
+          if not doc.exists():
+              lines = [
+                  "# MyDesk",
+                  "",
+                  "MyDesk is a fork of [CrossDesk](https://github.com/kunkundi/crossdesk) that:",
+                  "",
+                  "- renames the Windows application, installer, shortcuts, service and data paths from CrossDesk to MyDesk;",
+                  "- switches H.264 video decoding from the Windows D3D11/WMF hardware decoder to the Cisco",
+                  "  **OpenH264** software decoder already bundled with MiniRTC (the same decoder family used by",
+                  "  [KuKu Remote Lite](https://github.com/kukuvm/kuku-remote/tree/main/src-lite)), and negotiates",
+                  "  H.264 (H264Only) with the remote peer so OpenH264 can decode the Annex-B stream.",
+                  "",
+                  "## Build and release",
+                  "",
+                  "Run the `Build MyDesk Windows (installer + portable)` workflow on the `mydesk` branch.",
+                  "It builds:",
+                  "",
+                  "- `mydesk-win-x64-1.7.9-mydesk.exe` - Windows x64 installer (NSIS);",
+                  "- `mydesk-win-x64-portable-1.7.9-mydesk.zip` - Windows x64 portable package.",
+                  "",
+                  "Both assets are attached to the GitHub release `v1.7.9-mydesk`.",
+                  "",
+                  "The project remains licensed under GPL-3.0; see LICENSE.",
+                  "",
+              ]
+              doc.write_text("\n".join(lines), encoding="utf-8")
+              print("wrote MYDESK.md")
+          PATCHPY
+      - name: Commit patched sources
+        id: commit
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "Switch H.264 decoding to OpenH264 software decoder (KuKu Remote style)"
+            git push origin HEAD:mydesk
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-installer:
+    name: Build MyDesk installer (x64)
+    needs: prepare
     runs-on: windows-2022
+    timeout-minutes: 150
     env:
       XMAKE_GLOBALDIR: D:\xmake_global
       MYDESK_VERSION: 1.7.9-mydesk
-
     steps:
-      # Reuse downloaded xmake dependencies across pushes to mydesk.
       - name: Cache xmake dependencies
         uses: actions/cache@v5
         with:
@@ -30,9 +149,6 @@ jobs:
           key: mydesk-win-x64-xmake-v2-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/**/xmake.lua', '.gitmodules') }}
           restore-keys: |
             mydesk-win-x64-xmake-v2-
-
-      # Xmake >=2.6.6 has a built-in cross-platform compiler cache (MSVC too).
-      # Persist its cache directory so later rebuilds only compile changed files.
       - name: Cache xmake compile cache
         uses: actions/cache@v5
         with:
@@ -40,23 +156,89 @@ jobs:
             D:\xmake_global\cache
             D:\xmake_global\.xmake\cache
             C:\Users\runneradmin\.xmake\cache
-          key: mydesk-win-x64-ccache-v2-${{ github.sha }}
+          key: mydesk-win-x64-installer-ccache-v1-${{ github.sha }}
           restore-keys: |
             mydesk-win-x64-ccache-v2-
-
+            mydesk-win-x64-installer-ccache-v1-
       - name: Checkout source and submodules
         uses: actions/checkout@v5
         with:
+          ref: ${{ needs.prepare.outputs.sha }}
           submodules: recursive
           fetch-depth: 1
-
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake
         with:
           minimum-version: 3.1.1
+      - name: Ensure NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
+          makensis /VERSION
+      - name: Configure and build Windows installer
+        shell: pwsh
+        run: |
+          $env:CROSSDESK_UPDATE_PUBLIC_KEY = ""
+          xmake f -v -p windows -a x64 -m release `
+            --CROSSDESK_VERSION=$env:MYDESK_VERSION `
+            --CROSSDESK_PORTABLE=false `
+            --USE_CUDA=false `
+            --ccache=y -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $releaseDir = "build\windows\x64\release"
+          Copy-Item -LiteralPath (Join-Path $releaseDir "crossdesk.exe") `
+            -Destination (Join-Path $releaseDir "MyDesk.exe") -Force
+          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:MYDESK_VERSION -Arch x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload MyDesk installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-win-x64-installer
+          path: apps/desktop/scripts/windows/mydesk-win-x64-${{ env.MYDESK_VERSION }}.exe
+          if-no-files-found: error
+          retention-days: 30
 
-      # Portable build: no NSIS installer, no Windows service registration,
-      # no Credential Provider / certificate changes on the target machine.
+  build-portable:
+    name: Build MyDesk portable package (x64)
+    needs: prepare
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      XMAKE_GLOBALDIR: D:\xmake_global
+      MYDESK_VERSION: 1.7.9-mydesk
+    steps:
+      - name: Cache xmake dependencies
+        uses: actions/cache@v5
+        with:
+          path: D:\xmake_global\.xmake\packages
+          key: mydesk-win-x64-xmake-v2-${{ hashFiles('xmake.lua', 'apps/desktop/xmake/**', 'deps/**/xmake.lua', '.gitmodules') }}
+          restore-keys: |
+            mydesk-win-x64-xmake-v2-
+      - name: Cache xmake compile cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            D:\xmake_global\cache
+            D:\xmake_global\.xmake\cache
+            C:\Users\runneradmin\.xmake\cache
+          key: mydesk-win-x64-portable-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            mydesk-win-x64-ccache-v2-
+            mydesk-win-x64-portable-ccache-v1-
+      - name: Checkout source and submodules
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: recursive
+          fetch-depth: 1
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: 3.1.1
       - name: Configure and build portable client
         shell: pwsh
         run: |
@@ -69,15 +251,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake b -vy crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # The mydesk branch renamed the packaged exe to MyDesk.exe, but xmake
-          # still emits crossdesk.exe. Provide the name pkg.ps1 expects.
           $releaseDir = "build\windows\x64\release"
           Copy-Item -LiteralPath (Join-Path $releaseDir "crossdesk.exe") `
             -Destination (Join-Path $releaseDir "MyDesk.exe") -Force
           ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:MYDESK_VERSION -Arch x64 -Portable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload MyDesk portable client
+      - name: Upload MyDesk portable package
         uses: actions/upload-artifact@v4
         with:
           name: mydesk-win-x64-portable
@@ -85,11 +264,31 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # Stable download URL for every later rebuild.
-      - name: Publish to latest release
+  publish:
+    name: Publish MyDesk release
+    needs: [prepare, build-installer, build-portable]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mydesk-win-x64-*
+          path: dist
+          merge-multiple: true
+      - name: List release files
+        run: ls -lh dist
+      - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: mydesk-portable-latest
-          name: MyDesk Portable (latest x64)
-          files: apps/desktop/scripts/windows/mydesk-win-x64-portable-${{ env.MYDESK_VERSION }}.zip
-          overwrite_files: true
+          tag_name: v1.7.9-mydesk
+          name: MyDesk 1.7.9 (Windows x64)
+          body: |
+            MyDesk Windows x64 发布包
+            - 基于 CrossDesk 源码，应用名称、安装程序、服务、快捷方式与数据目录已改为 MyDesk。
+            - H.264 视频解码改为 Cisco OpenH264 软件解码（与 KuKu Remote Lite 的 OpenH264 解码一致），并强制 H.264 协商。
+            - 安装版：mydesk-win-x64-1.7.9-mydesk.exe
+            - 便携版：mydesk-win-x64-portable-1.7.9-mydesk.zip
+          files: |
+            dist/mydesk-win-x64-1.7.9-mydesk.exe
+            dist/mydesk-win-x64-portable-1.7.9-mydesk.zip
+          fail_on_unmatched_files: true
